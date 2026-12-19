@@ -1,0 +1,122 @@
+# ============================================================
+# سيرفر GitHub الدائم: سطح مكتب كامل على داتا سنتر GitHub (نت سريع)
+# - مفيش أي جهاز من أجهزتك: الشغل كله على runner GitHub
+# - بيبدأ لوحده كل 6 ساعات (schedule) + يدوي (Run workflow)
+# - الوصول: رابط متصفح (noVNC) من Cloudflare tunnel - من غير حساب/توكن/كارت
+# - البيانات: مجلد persistent-data في الريبو (بيتزامن كل 10 دقايق)
+# - الريبو Public = دقايق Actions مجانية بلا حدود (Private = 2000 د/شهر)
+#   => لا أسرار/توكنز داخل persistent-data أبداً
+# Secret مطلوبة واحدة بس: RDP_PASSWORD (كلمة سر سطح المكتب)
+# ============================================================
+name: Permanent Cloud Desktop (GitHub)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      DATA_DIR: /home/rdp/my-data
+      PERSIST_DIR: ${{ github.workspace }}/persistent-data
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install desktop (XFCE + VNC + noVNC)
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            tigervnc-standalone-server novnc websockify dbus-x11 \
+            xfce4 xfce4-goodies thunar mousepad ristretto xarchiver \
+            curl git python3 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 tigervnc-standalone-server novnc websockify
+          # برامج كاملة (اختيارية - فشلها لا يوقف الجلسة)
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress vlc gimp filezilla htop unzip 2>/dev/null || echo "apps optional install skipped/failed"
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+            && sudo apt-get install -y /tmp/chrome.deb 2>/dev/null || echo "chrome optional failed"
+
+      - name: User + VNC password + session
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          sudo useradd -m -s /bin/bash rdp || true
+          echo "rdp:${RDP_PASSWORD}" | sudo chpasswd
+          sudo mkdir -p /home/rdp/.vnc "$DATA_DIR" /home/rdp/Desktop
+          printf '%s' "$RDP_PASSWORD" | vncpasswd -f | sudo tee /home/rdp/.vnc/passwd >/dev/null
+          sudo chmod 600 /home/rdp/.vnc/passwd
+          cat > /home/rdp/.vnc/xstartup <<'EOF'
+          #!/bin/sh
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+          export XDG_SESSION_TYPE=x11
+          exec dbus-launch --exit-with-session startxfce4
+          EOF
+          sudo chmod +x /home/rdp/.vnc/xstartup
+          sudo chown -R rdp:rdp /home/rdp
+
+      - name: Restore persistent-data from repo
+        run: |
+          mkdir -p "$DATA_DIR" "$PERSIST_DIR"
+          if [ -n "$(ls -A "$PERSIST_DIR" 2>/dev/null)" ]; then
+            cp -a "$PERSIST_DIR"/. "$DATA_DIR"/ 2>/dev/null || true
+            echo "restored files from repo"
+          fi
+          sudo chown -R rdp:rdp "$DATA_DIR" || true
+
+      - name: Start VNC + noVNC (browser)
+        run: |
+          sudo -u rdp bash -c "cd /home/rdp && vncserver :1 -geometry 1280x720 -depth 24 -rfbport 5901 -localhost -nolisten tcp"
+          nohup websockify --web=/usr/share/novnc 6080 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
+          sleep 6
+          curl -s -o /dev/null -w "noVNC local http: %{http_code}\n" http://127.0.0.1:6080/vnc.html || echo "websockify not responding yet"
+
+      - name: Cloudflare tunnel (no account) + publish link
+        run: |
+          curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+            [ -n "$URL" ] && break || sleep 2
+          done
+          echo "DESKTOP_URL=$URL"
+          { echo "### 🖥️ سطح المكتب بتاعك"; echo ""; echo "**افتح الرابط ده في المتصفح:** $URL"; echo ""; echo "كلمة السر = RDP_PASSWORD اللي حطيتها في Secrets"; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$PERSIST_DIR"
+          printf '%s\n' "$URL" > "$PERSIST_DIR/current-url.txt"
+          sudo cp -a "$DATA_DIR"/. "$PERSIST_DIR"/ 2>/dev/null || true
+          git config user.name "rdp-bot"; git config user.email "rdp-bot@users.noreply.github.com"
+          git add persistent-data && git commit -m "desktop url $(date -u +%F-%H:%M)" && git push || echo "url push skipped"
+
+      - name: Keep alive + auto-save every 10 min
+        run: |
+          git config user.name "rdp-bot"; git config user.email "rdp-bot@users.noreply.github.com"
+          for i in $(seq 1 31); do
+            echo "alive $i - $(date -u +%H:%M:%S)"
+            # لو أي خدمة وقعت شغّلها تاني (النفق كمان - ورابطه الجديد بيتكتب في الريبو)
+            pgrep -f websockify >/dev/null || nohup websockify --web=/usr/share/novnc 6080 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
+            pgrep -x Xvnc >/dev/null || sudo -u rdp bash -c "cd /home/rdp && vncserver :1 -geometry 1280x720 -depth 24 -rfbport 5901 -localhost -nolisten tcp" || true
+            if ! pgrep -f "cloudflared tunnel" >/dev/null; then
+              nohup /tmp/cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+              sleep 10
+              NEWURL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+              if [ -n "$NEWURL" ]; then
+                printf '%s\n' "$NEWURL" > "$PERSIST_DIR/current-url.txt"
+                echo "### tunnel renewed: $NEWURL" >> "$GITHUB_STEP_SUMMARY" || true
+              fi
+            fi
+            # حفظ الشغل في الريبو
+            mkdir -p "$PERSIST_DIR"
+            sudo cp -a "$DATA_DIR"/. "$PERSIST_DIR"/ 2>/dev/null || true
+            git add persistent-data >/dev/null 2>&1 || true
+            if ! git diff --cached --quiet; then
+              git commit -m "auto-save $(date -u +%F-%H:%M)" >/dev/null 2>&1 || true
+              git push origin HEAD:"$GITHUB_REF_NAME" >/dev/null 2>&1 || echo "push retry next round"
+            fi
+            sleep 600
+          done
